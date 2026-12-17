@@ -5,7 +5,7 @@ import { cancelApplication, retryApplication } from "../../actions";
 
 type Field = { key: string; label: string; type: string; required: boolean };
 type Detail = {
-  id: string; state: string; attempt: number; error: string; gate: { action?: string; rule?: string; problems?: string[] };
+  id: string; state: string; attempt: number; error: string; dry_run: boolean; outcome: string; gate: { action?: string; rule?: string; problems?: string[] };
   submitted_at: string | null; llm_cost_usd: number; job: { title: string; company: string; url: string } | null;
   events: { from: string; to: string; actor: string; data: Record<string, unknown>; at: string }[];
   pages: { attempt: number; page_index: number; url: string; page: { fields: Field[]; kind: string };
@@ -23,16 +23,18 @@ export default async function ApplicationDetail({ params }: { params: Promise<{ 
     return <ErrorBox error={e} />;
   }
   const running = ["queued", "in_progress", "needs_input", "ready_for_review"].includes(d.state);
+  const dryDone = d.outcome?.startsWith("dry_run");
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
         <h1 className="mb-0">{d.job?.title}</h1><span className="text-slate-500">{d.job?.company}</span>
-        <Badge tone={d.state}>{d.state.replaceAll("_", " ")}</Badge>
+        {dryDone ? <Badge tone={d.outcome}>dry run finished · not submitted</Badge> : <Badge tone={d.state}>{d.state.replaceAll("_", " ")}</Badge>}
+        {d.dry_run && running && <Badge>dry run</Badge>}
         <span className="text-xs text-slate-500">attempt {d.attempt} · LLM ${d.llm_cost_usd.toFixed(3)}</span>
         <div className="ml-auto flex gap-2">
           {d.job && <a className="btn-secondary" href={d.job.url} target="_blank" rel="noreferrer">Posting ↗</a>}
           {running ? <form action={cancelApplication}><input type="hidden" name="id" value={d.id} /><button className="btn-danger">Cancel</button></form>
-            : <form action={retryApplication}><input type="hidden" name="id" value={d.id} /><button className="btn-secondary">Retry</button></form>}
+            : <form action={retryApplication}><input type="hidden" name="id" value={d.id} /><button className={dryDone ? "btn" : "btn-secondary"}>{dryDone || d.dry_run ? "Apply for real" : "Retry"}</button></form>}
         </div>
       </div>
       {d.error && <div className="card text-sm text-rose-700 dark:text-rose-300">{d.error}</div>}

@@ -30,9 +30,33 @@ export async function feedbackJob(form: FormData) {
 }
 
 export async function importJobUrl(form: FormData) {
-  const out = await api<{ job_id?: string }>("/api/v1/jobs/import-url", { method: "POST", json: { url: str(form, "url") } });
+  const out = await api<{ job_id?: string; batch_id?: string }>("/api/v1/jobs/import-url", { method: "POST", json: { url: str(form, "url") } });
   revalidatePath("/jobs");
   if (out.job_id) redirect(`/jobs/${out.job_id}`); // single forms (Google Forms) open straight on the job page
+  if (out.batch_id) redirect(`/links/${out.batch_id}`); // any other link is resolved and applied to like a pasted list
+}
+
+export type LinkBatchState = { error?: string; text?: string };
+
+export async function createLinkBatch(_prev: LinkBatchState, form: FormData): Promise<LinkBatchState> {
+  const text = String(form.get("text") ?? "");
+  let batchId = "";
+  try {
+    const out = await api<{ batch_id: string }>("/api/v1/links/batches", {
+      method: "POST",
+      json: { text, dry_run: form.get("dry_run") === "on", auto_apply: form.get("auto_apply") === "on", force: form.get("force") === "on" },
+    });
+    batchId = out.batch_id;
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e), text };
+  }
+  revalidatePath("/links");
+  redirect(`/links/${batchId}`); // outside the try: redirect() works by throwing
+}
+
+export async function linkItemAction(form: FormData) {
+  await api(`/api/v1/links/items/${str(form, "id")}/${str(form, "action")}`, { method: "POST" });
+  revalidatePath(`/links/${str(form, "batch_id")}`);
 }
 
 export async function runSearch(form: FormData) {
@@ -54,7 +78,9 @@ export async function answerIntervention(form: FormData) {
   const id = str(form, "id");
   const kind = str(form, "kind");
   let body: Record<string, unknown> = {};
-  if (kind === "review_before_submit" || kind === "account_creation_consent") body = { decision: str(form, "decision") };
+  if (kind === "review_before_submit" || kind === "account_creation_consent" || kind === "takeover")
+    body = { decision: str(form, "decision") || "continue" };
+  else if (kind === "missing_answer_in_browser") body = { in_browser: true };
   else if (kind === "missing_answer") {
     const answers: Record<string, unknown> = {};
     const remember: Record<string, string> = {};
@@ -104,13 +130,22 @@ export async function tailorJob(form: FormData) {
   redirect(`/documents/${out.resume.id}`);
 }
 
-export async function importProfile(form: FormData) {
+export type ImportState = { error?: string; saved?: number; text?: string };
+
+export async function importProfile(_prev: ImportState, form: FormData): Promise<ImportState> {
   const fd = new FormData();
   const file = form.get("file");
+  const text = str(form, "text");
   if (file instanceof File && file.size > 0) fd.set("file", file);
-  else fd.set("text", str(form, "text"));
-  await api("/api/v1/profile/import", { method: "POST", body: fd });
-  revalidatePath("/profile");
+  else fd.set("text", text);
+  try {
+    const out = await api<{ version: number }>("/api/v1/profile/import", { method: "POST", body: fd });
+    revalidatePath("/profile");
+    return { saved: out.version };
+  } catch (e) {
+    // returned, not thrown: production builds hide thrown messages. `text` keeps the paste in the box.
+    return { error: e instanceof Error ? e.message : String(e), text };
+  }
 }
 
 export async function saveProfileJson(form: FormData) {

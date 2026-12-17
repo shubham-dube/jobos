@@ -30,6 +30,13 @@ def hello(body: RunnerHello, runner: Runner = Depends(runner_auth), s: Session =
     r = s.get(Runner, runner.id)
     assert r is not None
     r.version, r.os, r.max_sessions, r.last_seen_at = body.runner_version, body.os[:80], body.max_sessions, datetime.now(UTC)
+    orphans = rg.orphan_leases(s, r)
+    s.commit()
+    if orphans:
+        from jobos.workflows.runtime import client
+
+        for workflow_id, topic, result in orphans:
+            client().send(workflow_id, result, topic)
     return {"runner_id": str(r.id), "name": r.name}
 
 

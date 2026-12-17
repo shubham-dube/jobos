@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     # LLM (ADR-0011)
     openrouter_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    anthropic_api_key: str = ""  # enables "anthropic:<model>" routes
+    anthropic_effort: str = "low"  # low | medium | high: more thinking costs more output tokens
     llm_default_route: str = "openrouter:anthropic/claude-sonnet-5.5"
     llm_routes: dict[str, str] = Field(default_factory=dict)  # task -> "provider:model"
     llm_daily_budget_usd: float = 5.0

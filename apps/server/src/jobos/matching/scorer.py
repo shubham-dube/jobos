@@ -53,4 +53,5 @@ def score_job(gateway: LLMGateway, profile_summary: str, *, title: str, company:
         f"CANDIDATE\n{profile_summary}\n\nJOB\nTitle: {title}\nCompany: {company}\nLocations: {', '.join(locations)}\n"
         f"Work-authorization assessment: {eligibility}\n\n{untrusted('job_description', description, limit=6000)}"
     )
-    return gateway.structured("job.match", SYSTEM, user, MatchVerdict, ref=ref, max_tokens=700)
+    # room for the model's thinking: 700 cut ~1 answer in 7 short on Haiku, and each retry is paid again
+    return gateway.structured("job.match", SYSTEM, user, MatchVerdict, ref=ref, max_tokens=2000)

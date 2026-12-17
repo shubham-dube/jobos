@@ -91,6 +91,28 @@ def expire_stale(s: Session) -> int:
     return n
 
 
+def orphan_leases(s: Session, runner: Runner) -> list[tuple[str, str, dict[str, Any]]]:
+    """A runner that says hello has just started: tasks it still held died with its old process (and their tabs).
+    Finish them now instead of after their full timeout. A submit becomes "expired" (the workflow then marks the
+    application uncertain, never retries); anything else is session_lost, so the application restarts cleanly.
+    Returns (workflow_id, topic, result) for each, to wake the waiting workflows."""
+    rows = s.scalars(select(RunnerTaskRecord).where(RunnerTaskRecord.runner_id == runner.id,
+                                                    RunnerTaskRecord.status == "leased")).all()
+    out = []
+    for r in rows:
+        if r.type in NON_IDEMPOTENT:
+            r.status = "expired"
+            r.result = {"ok": False, "error": "runner restarted during submit", "error_kind": "fatal"}
+        else:
+            r.status = "done"
+            r.result = {"ok": False, "error": "runner restarted; browser tab for this session is gone",
+                        "error_kind": "session_lost"}
+        r.completed_at = datetime.now(UTC)
+        if r.workflow_id:
+            out.append((r.workflow_id, r.topic, r.result))
+    return out
+
+
 def task_result(s: Session, task_id: uuid.UUID) -> dict[str, Any] | None:
     row = s.get(RunnerTaskRecord, task_id)
     if row and row.status in ("done", "expired"):

@@ -54,7 +54,7 @@ Fingerprints by URL patterns and DOM markers, e.g. `boards.greenhouse.io` / `job
 For each field, try in order; stop at first confident answer:
 1. **Deterministic profile mapping** — name, email, phone, address, links, education, current company, etc. (canonical field taxonomy; adapters map known keys directly).
 2. **Policy presets** — work authorization, sponsorship, EEO (default decline), salary, notice period, relocation.
-3. **Answer bank match** — embedding search over canonical questions + LLM confirmation that the stored answer fits *this* question and option list. Respect scope (global/company/job).
+3. **Answer bank match** (current code: filled directly only when the question is the same apart from case, spacing and punctuation; looser fuzzy matches go to the resolver LLM as previous answers to judge). Target design: — embedding search over canonical questions + LLM confirmation that the stored answer fits *this* question and option list. Respect scope (global/company/job).
 4. **Grounded generation** — only for open-text questions that legitimately need composition (e.g. "Why do you want to join?"). Inputs restricted to profile facts, job description, company facts. Output flagged `generated` and always shown in review until the user enables auto-approve for generated text.
 5. **Unresolved** → intervention.
 
@@ -63,6 +63,14 @@ Fill Plan entry:
 {"key": "q_123", "value": "Yes", "source": "preset:work_auth.IN", "confidence": 0.99,
  "evidence": ["profile.work_authorization[IN]=citizen"], "generated": false}
 ```
+
+**Legal agreements (spec 0003, AC8).** Before step 1, every checkbox or choice field that is a legal agreement is sorted into a
+consent kind (`forms/taxonomy.py: consent_kind`): `arbitration`, `background_check`, `restrictive_covenant` (non-compete and
+similar), `site_terms`, `privacy`, `truthfulness`. The binding kinds are checked first, so "I agree to the Terms and the
+Arbitration Agreement" counts as arbitration. `privacy` and `truthfulness` are always accepted. The rest follow
+`settings.consent` (defaults: `site_terms` = agree; arbitration, background check and restrictive covenant = ask).
+When the setting is "ask", the field is filled only from an exact answer-bank match (the founder's earlier decision).
+Otherwise it becomes a required unresolved item for the founder. The LLM is never asked to decide a legal agreement.
 
 Confidence thresholds per submit mode (configurable): `auto` ≥ 0.85; `auto_if_confident` ≥ 0.95 for all required fields else review.
 
@@ -77,6 +85,26 @@ When the page is not a form we understand (interstitial, "Apply with…" chooser
 - **Navigator** agent (browser-use, or Claude computer use for canvas-like pages) gets a goal ("reach the application form for job X") and a **restricted tool set**: click, type into non-sensitive fields, scroll, go back, wait. It **cannot** submit, cannot enter credentials, cannot navigate off allowed domains (job's ATS + company domain + identity providers).
 - Step and token budgets per attempt (e.g. 25 steps). On exhaustion → `UNKNOWN_PAGE` intervention.
 - Successful navigation paths are cached per domain (idea borrowed from Stagehand's action caching) so the next run is deterministic.
+
+### 7a. Takeover (the founder finishes a hard step)
+When an attempt gets stuck, it does not fail and close the tab. Stuck means one of these:
+- the form cannot be reached
+- a fill error
+- the Next click fails
+- too many pages
+- the gate is blocked
+- the site rejects the values
+
+Instead, with `takeover.on_stuck` on (the default), the workflow:
+1. runs a runner `focus` task, which brings the tab to the front and holds it so it is never closed as idle;
+2. opens a `takeover` intervention.
+
+The founder works in that tab (OTP codes, logins, awkward widgets, a CAPTCHA) and then answers with one of:
+- `continue`: re-extract the page after it settles and resume the normal page loop. The gate still applies to the final submit.
+- `submitted`: the founder clicked submit themselves; the application is recorded as submitted.
+- `give_up`: the application is marked skipped.
+
+The limit is `takeover.max_per_application` per application. A `missing_answer` item can also be answered with `in_browser`. Those fields then count as founder-filled: they are left out of later fill plans and nothing is stored in the answer bank.
 
 ## 8. Submit gate (the only path to a final click)
 Checks, all must pass:

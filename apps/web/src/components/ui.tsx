@@ -12,6 +12,10 @@ const STATE_COLORS: Record<string, string> = {
   submitting: "bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300",
   failed: "bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300",
   rejected: "bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300",
+  resolving: "bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300",
+  resolved: "bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300",
+  dry_run_complete: "bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300",
+  dry_run_needs_account: "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300",
   uncertain: "bg-yellow-100 text-yellow-800 dark:bg-yellow-900/40 dark:text-yellow-300",
 };
 

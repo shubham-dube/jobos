@@ -9,6 +9,7 @@ import asyncio
 import random
 
 from playwright.async_api import Locator, Page
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 
 class Human:
@@ -39,7 +40,14 @@ class Human:
     async def click(self, loc: Locator) -> None:
         await self.move_to(loc)
         await self.pause(0.1, 0.35)
-        await loc.click(timeout=10000)
+        try:
+            await loc.click(timeout=10000)
+        except PlaywrightTimeoutError:
+            # Found but never "clickable": usually a transparent overlay or a button still animating (TurboHire's
+            # Apply). Click the same element the way the page's own script would.
+            if not await loc.count():
+                raise
+            await loc.evaluate("el => el.click()")
 
     async def type_text(self, loc: Locator, text: str) -> None:
         """Clear and type. Long answers are partly typed then inserted, like a paste."""

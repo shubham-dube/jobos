@@ -90,7 +90,8 @@ def attempt_context(s: Session, app_id: uuid.UUID) -> dict[str, Any]:
         s, app.candidate_id, match.resume_label if match else "")
     if doc and app.document_id is None:
         app.document_id = doc.id
-    board = company.board_token if company else ""
+    # jobs imported from a single link have no company board; their platform token is kept on the job
+    board = company.board_token if company else str((job.raw or {}).get("board_token", ""))
     return {
         "application_id": str(app.id), "candidate_id": str(app.candidate_id), "job_id": str(job.id),
         "attempt": app.attempt, "apply_url": job.apply_url, "ats": job.ats, "company": job.company_name,
@@ -99,7 +100,15 @@ def attempt_context(s: Session, app_id: uuid.UUID) -> dict[str, Any]:
         "match_score": match.score if match else None, "legitimacy": match.legitimacy if match else None,
         "dry_run": bool(app.dry_run), "resume_document_id": str(doc.id) if doc else "", "resume_filename": doc.filename if doc else "",
         "documents": default_documents(s, app.candidate_id, job.id),
+        "via_link": bool((job.raw or {}).get("via_link")),
+        "takeover": _takeover_settings(s, app.candidate_id),
     }
+
+
+def _takeover_settings(s: Session, candidate_id: uuid.UUID) -> dict[str, Any]:
+    from jobos.services.candidates import get_candidate_settings
+
+    return get_candidate_settings(s, candidate_id).takeover.model_dump()
 
 
 def default_documents(s: Session, candidate_id: uuid.UUID, job_id: uuid.UUID | None = None) -> dict[str, str]:

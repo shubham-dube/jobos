@@ -3,14 +3,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from jobos.domain.settings import CandidateSettings
 from jobos.forms.answer_bank import find_candidates, save_answer
 from jobos.forms.gate import evaluate_gate, gate_token, verify_gate_token
 from jobos.forms.resolver import ResolveContext, resolve_page
 from jobos.forms.taxonomy import Ctx, map_field
+from jobos.llm import TruncatedOutput
 from jobos.llm.fake import FakeProvider
 from jobos.llm.gateway import LLMGateway
 from jobos.services.candidates import get_or_create_default_candidate
+from jobos.services.profile_import import build_profile
 from jobos_common.forms import (
     FieldResult,
     FieldType,
@@ -83,6 +87,101 @@ def test_answer_bank_reuse_without_llm(session) -> None:
     out = resolve_page(session, _gateway(fake), page, rc)
     assert out.plan.values[0].value == "30 days" and out.plan.values[0].source == ValueSource.answer_bank
     assert fake.calls == []  # no LLM call needed
+
+
+@pytest.mark.parametrize(("saved", "label"), [
+    ("How many LeetCode problems have you solved?", "LeetCode"),  # short label inside a longer question
+    ("Expected salary", "Expected salary (USD)"),  # saved question inside a longer label
+    ("What was your Class 12th percentage?", "What was your Class 10th percentage?"),  # one character apart
+    ("Years of experience with C++", "Years of experience with C#"),
+    ("Expected CTC (\u20b9)", "Expected CTC ($)"),
+])
+def test_looser_answer_matches_are_judged_not_auto_filled(session, saved: str, label: str) -> None:
+    cand = get_or_create_default_candidate(session)
+    save_answer(session, cand.id, saved, "saved-value")
+    page = FormPage(url="https://x", fields=[f("q", label)])
+    rc = ResolveContext(profile=PROFILE, candidate_id=cand.id, job_title="SWE", company="Acme", job_countries=["IN"])
+    fake = FakeProvider()
+    fake.on("form.resolve", lambda req: {"fields": [{"key": "q", "action": "ask", "confidence": 0.0}]})
+    out = resolve_page(session, _gateway(fake), page, rc)
+    assert out.plan.values == [] and fake.calls  # the model decides; nothing is filled behind its back
+    session.rollback()
+
+
+def test_same_question_wins_over_looser_matches(session) -> None:
+    cand = get_or_create_default_candidate(session)
+    for i in range(4):
+        save_answer(session, cand.id, f"Preferred shift timing option {i}", "other", scope="company", scope_ref="acme")
+    save_answer(session, cand.id, "Preferred shift", "Day")
+    best = find_candidates(session, cand.id, "preferred  shift: *", company="Acme")[0]
+    assert best.exact and best.value == "Day"
+    session.rollback()
+
+
+@pytest.mark.parametrize("cut_off", [{"finish_reason": "length"}, {"output_tokens": 48_000}])
+def test_profile_import_rejects_cut_off_output(cut_off: dict) -> None:
+    class CutOff(FakeProvider):
+        def complete(self, request, model):
+            resp = super().complete(request, model)  # parses fine, as when the provider closes the JSON
+            if "finish_reason" in cut_off:
+                resp.raw["finish_reason"] = cut_off["finish_reason"]
+            else:
+                resp.output_tokens = cut_off["output_tokens"]
+            return resp
+
+    fake = CutOff()
+    with pytest.raises(TruncatedOutput):
+        build_profile(_gateway(fake), "career document " * 20)
+    assert len(fake.calls) == 1  # no paid retry that would hit the same limit
+
+
+def test_form_prompt_sends_each_fact_once_and_keeps_every_citable_id() -> None:
+    import json as _json
+
+    from jobos.forms.resolver import _compact_profile
+
+    data = _compact_profile(PROFILE)
+    blob = _json.dumps(data, ensure_ascii=False)
+    for item in [*PROFILE.work, *PROFILE.projects]:
+        for h in item.highlights:
+            assert blob.count(_json.dumps(h.text, ensure_ascii=False)) == 1
+    assert all(f'"{fid}"' in blob for fid in PROFILE.fact_index())
+    assert data["work_authorization"] and "needs_sponsorship" in data["work_authorization"][0]
+    assert "willing_to_relocate" in data["preferences"]
+    assert sorted(n.removesuffix(" (stretch)") for ns in data["skills"].values() for n in ns) == sorted(
+        s.name for s in PROFILE.skills)
+
+
+def test_anthropic_provider_builds_requests_and_prices_usage() -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace as NS
+
+    from jobos.llm.anthropic_provider import AnthropicProvider
+    from jobos.llm.base import LLMMessage, LLMRequest
+
+    sent: list[dict] = []
+
+    def stream(**params):
+        sent.append(params)
+        usage = NS(input_tokens=1_000, output_tokens=100, cache_creation_input_tokens=0,
+                   cache_read_input_tokens=10_000)
+        msg = NS(id="m", model=params["model"], stop_reason="max_tokens", usage=usage,
+                 content=[NS(type="thinking"), NS(type="text", text="{}")])
+        return nullcontext(NS(get_final_message=lambda: msg))
+
+    provider = AnthropicProvider("k", client=NS(beta=NS(messages=NS(stream=stream))))
+    request = LLMRequest(task="job.match", max_tokens=700, temperature=0.1, messages=[
+        LLMMessage(role="system", content="rules"),
+        LLMMessage(role="user", content="fields", cached_prefix="P" * 5000)])
+    out = provider.complete(request, "anthropic/claude-haiku-5.5")
+    body = sent[0]
+    assert body["model"] == "claude-haiku-5-5" and body["max_tokens"] == 4000 and "temperature" not in body
+    assert body["system"][0]["text"] == "rules" and "fallbacks" not in body
+    assert body["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert out.text == "{}" and out.raw["finish_reason"] == "length" and out.input_tokens == 11_000
+    assert out.cost_usd == pytest.approx((1_000 * 0.10 + 100 * 0.50 + 10_000 * 0.01) / 1e6)
+    provider.complete(request, "claude-sonnet-5-5")
+    assert sent[1]["fallbacks"] == "default"
 
 
 def test_gate_blocks_on_problems_and_signs_tokens() -> None:

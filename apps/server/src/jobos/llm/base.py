@@ -13,6 +13,15 @@ class BudgetExceeded(LLMError):
     pass
 
 
+class CreditExhausted(BudgetExceeded):
+    """The provider account or key is out of credit. Treated like the daily budget: AI work pauses and resumes
+    once the founder tops up, instead of every link and application failing."""
+
+
+class TruncatedOutput(LLMError):
+    """The model hit the output token limit, so the answer is incomplete."""
+
+
 class LLMMessage(BaseModel):
     role: str  # system | user | assistant
     content: str

@@ -121,13 +121,18 @@ class RunnerAgent:
         if task.type == TaskType.close_session:
             await self.browser.close_session(task.session_id)
             return TaskResult(ok=True)
-        create = task.type in (TaskType.open_page, TaskType.check_session, TaskType.fetch_text)
+        create = task.type in (TaskType.open_page, TaskType.check_session, TaskType.fetch_text,
+                               TaskType.resolve_link)
         page = await self.browser.page_for(task.session_id, create=create)
         if page is None:
             return TaskResult(ok=False, error="browser tab for this session is gone", error_kind=ErrorKind.session_lost)
         ops = PageOps(page, Human(page, slow=self.cfg.slow_typing), self.files_dir)
         p = task.payload
 
+        if task.type == TaskType.focus:  # the founder takes over this tab: put it in front
+            await page.bring_to_front()
+            self.browser.hold(task.session_id)  # it may wait hours for the founder: don't close it as idle
+            return TaskResult(ok=True, data={"url": page.url})
         if task.type == TaskType.open_page:
             body = OpenPagePayload.model_validate(p)
             status = None
@@ -151,6 +156,8 @@ class RunnerAgent:
             return TaskResult(ok=True, data={"page": fp.model_dump(mode="json")},
                               artifacts=[await ops.screenshot("open")])
         if task.type == TaskType.extract:
+            if p.get("settle"):  # the page may still be building its form (e.g. Eightfold, Workday)
+                await ops.settle(timeout_ms=int(p.get("settle_ms", 10000)), stable_s=float(p.get("stable_s", 3.0)))
             fp = await ops.extract()
             return TaskResult(ok=True, data={"page": fp.model_dump(mode="json")})
         if task.type == TaskType.fill:
@@ -200,6 +207,19 @@ class RunnerAgent:
             logged_in = any(m.lower() in text for m in body.logged_in_markers) and not any(
                 m.lower() in text for m in body.logged_out_markers)
             return TaskResult(ok=True, data={"logged_in": logged_in, "url": page.url})
+        if task.type == TaskType.resolve_link:
+            from jobos_common.runner import ResolveLinkPayload
+
+            from .resolve import resolve_link
+
+            try:
+                data = await resolve_link(page, ops, ResolveLinkPayload.model_validate(p))
+            except Exception as exc:
+                kind = ErrorKind.retryable if "net::ERR" in str(exc) or "Timeout" in str(exc) else ErrorKind.fatal
+                return TaskResult(ok=False, error=str(exc)[:500], error_kind=kind)
+            if data.status in (404, 410):
+                return TaskResult(ok=False, error=f"page not found (HTTP {data.status})", error_kind=ErrorKind.not_found)
+            return TaskResult(ok=True, data=data.model_dump(mode="json"), artifacts=[await ops.screenshot("resolve")])
         if task.type == TaskType.fetch_text:
             await page.goto(p["url"], wait_until="domcontentloaded", timeout=45000)
             await ops.settle(5000)

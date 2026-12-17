@@ -34,7 +34,8 @@ ALLOWED: dict[AppState, set[AppState]] = {
     A.in_progress: {A.needs_input, A.ready_for_review, A.submitting, A.failed, A.skipped, A.cancelled, A.queued},
     A.needs_input: {A.in_progress, A.expired, A.cancelled, A.skipped},
     A.ready_for_review: {A.submitting, A.skipped, A.in_progress, A.cancelled, A.expired},
-    A.submitting: {A.submitted, A.uncertain, A.failed},
+    # needs_input: the site's own validation rejected the submit (nothing sent) and the founder takes over the tab
+    A.submitting: {A.submitted, A.uncertain, A.failed, A.needs_input},
     A.uncertain: {A.submitted, A.acknowledged, A.failed, A.queued},
     A.submitted: {A.acknowledged, A.interviewing, A.rejected, A.ghosted, A.offer},
     A.acknowledged: {A.interviewing, A.rejected, A.ghosted, A.offer},
@@ -74,3 +75,4 @@ class InterventionKind(StrEnum):
     blocked = "blocked"
     account_creation_consent = "account_creation_consent"
     verify_email = "verify_email"
+    takeover = "takeover"  # stuck: the tab stays open; the founder fixes it there, then Continue / Give up

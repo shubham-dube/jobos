@@ -37,9 +37,14 @@ MasterProfile JSON structure. Rules:
 - Put exam scores, rankings, user/traction numbers and similar into facts (one fact per item).
 - Put internships, jobs and founder roles into work (employment_type: internship | full_time | founder |
   part_time | volunteer). Mark lower-priority items with priority -1 and headline items with priority 1.
-- Demographics: leave as "decline" unless explicitly stated by the candidate."""
+- Demographics: leave as "decline" unless explicitly stated by the candidate.
+- Output compact JSON (no indentation) and leave out empty fields; long documents must fit in one answer."""
+
+# A detailed career document (22 projects) needs well over 16k output tokens; unused allowance costs nothing.
+MAX_OUTPUT_TOKENS = 48_000
 
 
 def build_profile(gateway: LLMGateway, text: str, *, ref: str = "") -> MasterProfile:
     user = f"Candidate document:\n{untrusted('candidate_profile_document', text, limit=60000)}"
-    return gateway.structured("profile.extract", SYSTEM, user, MasterProfile, ref=ref, max_tokens=16000)
+    return gateway.structured("profile.extract", SYSTEM, user, MasterProfile, ref=ref,
+                              max_tokens=MAX_OUTPUT_TOKENS, require_complete=True)

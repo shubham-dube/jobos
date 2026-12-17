@@ -29,6 +29,7 @@ class Ctx:
     resume_document_id: str = ""
     separate_phone_country: bool = False
     documents: dict[str, str] | None = None  # kind (transcript, cover_letter, ...) -> default document id
+    consent: dict[str, str] | None = None  # ConsentPolicy as a dict: kind -> "agree" | "ask"
 
 
 Getter = Callable[[Ctx, FormField], tuple[object, str] | None]
@@ -197,6 +198,38 @@ CONSENT = re.compile(r"(i (acknowledge|agree|consent|confirm|certify|have read|h
                      r"terms (and|&) conditions|by (submitting|checking))", re.I)
 
 
+# Consent / agreement kinds, most binding first (spec 0003 AC8). The first matching kind wins, so a checkbox saying
+# "I agree to the terms, including binding arbitration" is an arbitration agreement, not just site terms.
+CONSENT_KINDS: list[tuple[str, re.Pattern[str]]] = [
+    ("arbitration", re.compile(r"arbitrat|class[- ]action|jury trial|waive\w* (my |any |the )?right", re.I)),
+    ("background_check", re.compile(
+        r"background (check|screen|investigation|verification)|criminal (record|history|background)|credit (check|report|history)|"
+        r"drug (test|screen)|reference check|consumer report|employment verification", re.I)),
+    ("restrictive_covenant", re.compile(r"non-?compete|non-?solicit|restrictive covenant|non-?disclosure agreement|\bnda\b", re.I)),
+    ("site_terms", re.compile(r"terms (and|&) conditions|terms of (use|service)|candidate (terms|agreement)|user agreement", re.I)),
+    ("privacy", re.compile(r"privacy|personal (data|information)|data (protection|processing)|gdpr|process(ing)? (of )?my", re.I)),
+    ("truthfulness", re.compile(r"\b(true|accurate|complete|correct)\b|certify|falsif|misrepresent|omission", re.I)),
+]
+ALWAYS_ACCEPTED = {"privacy", "truthfulness"}
+CHOICE_LIKE = {FieldType.checkbox, FieldType.radio, FieldType.select, FieldType.multiselect, FieldType.combobox}
+
+
+def consent_kind(f: FormField) -> str | None:
+    """The kind of agreement a choice/checkbox field asks for, if any."""
+    if f.type not in CHOICE_LIKE:
+        return None
+    text = " ".join([f.label, f.description, *f.options[:4]])
+    return next((kind for kind, pattern in CONSENT_KINDS if pattern.search(text)), None)
+
+
+def needs_founder_consent(ctx: Ctx, f: FormField) -> str | None:
+    """A binding agreement the consent policy says to ask about: returns its kind (else None)."""
+    kind = consent_kind(f)
+    if kind is None or kind in ALWAYS_ACCEPTED:
+        return None
+    return kind if (ctx.consent or {}).get(kind, "ask") != "agree" else None
+
+
 _ASKY = re.compile(r"^(what('?s| is) (your|the best)|your|please (enter|provide|share) your|enter your|kindly (enter|provide) "
                    r"your)\s+", re.I)
 
@@ -250,10 +283,13 @@ def map_field(ctx: Ctx, f: FormField) -> FillValue | None:
     single_ack = len(f.options) == 1 and re.search(r"acknowledg|confirm|agree|i have (read|reviewed)|accept",
                                                     f.options[0], re.I)
     if CONSENT.search(label) or single_ack:
+        if needs_founder_consent(ctx, f):
+            return None  # the resolver turns it into a question for the founder (never ticked by itself)
+        ref = f"consent:{consent_kind(f) or 'general'}"
         if f.type == FieldType.checkbox:
-            return FillValue(key=f.key, value=True, source=ValueSource.preset, source_ref="consent", confidence=0.95)
+            return FillValue(key=f.key, value=True, source=ValueSource.preset, source_ref=ref, confidence=0.95)
         if len(f.options) == 1 and (single_ack or CONSENT.search(label)):
-            return FillValue(key=f.key, value=f.options[0], source=ValueSource.preset, source_ref="consent",
+            return FillValue(key=f.key, value=f.options[0], source=ValueSource.preset, source_ref=ref,
                              confidence=0.95)
     return None
 

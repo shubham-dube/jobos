@@ -34,6 +34,8 @@ from .primitives import Counter, ask_human, call_runner, fire_runner
 log = structlog.get_logger(__name__)
 MAX_PAGES = 12
 MAX_NAV_STEPS = 8
+# a navigator "can't find the form" reason that means the site wants an account first
+SIGN_IN_ONLY = re.compile(r"sign[\s-]?in|log[\s-]?in|create an account|register|candidate (login|account)", re.I)
 
 
 # ------------------------------------------------------------------------------------- steps --
@@ -154,7 +156,8 @@ def resolve_step(ctx: dict[str, Any], page: dict[str, Any], extra_answers: dict[
             job_countries=ctx["countries"], job_id=ctx["job_id"], resume_document_id=ctx["resume_document_id"],
             documents=ctx.get("documents") or {},
             site_key=ctx["site_key"], recipe_fields=recipes.recipe_fields(s, ctx["site_key"]),
-            extra_answers=extra_answers, min_confidence=settings.thresholds.auto_answer_confidence)
+            extra_answers=extra_answers, min_confidence=settings.thresholds.auto_answer_confidence,
+            consent=settings.consent.model_dump())
         try:
             out = resolve_page(s, get_gateway(), FormPage.model_validate(page), rc,
                                ref=ctx["application_id"], error_hints=error_hints)
@@ -288,7 +291,10 @@ def auth_plan_step(ctx: dict[str, Any], page: dict[str, Any], tried: list[str]) 
     site_key = f"account:{host}"
     with session_scope() as s:
         cand_id = uuid.UUID(ctx["candidate_id"])
-        acc = get_candidate_settings(s, cand_id).accounts
+        st = get_candidate_settings(s, cand_id)
+        acc = st.accounts
+        # pasted-link applications follow the link setting (spec 0003 Q4: create accounts without asking)
+        creation = st.links.account_creation if ctx.get("via_link") else acc.account_creation
         email = acc.account_email or get_profile(s, cand_id).basics.email
         if "sso_google" in kinds and acc.use_google_sso and "google" not in tried:
             return {"method": "google", "google_account": acc.google_account}
@@ -297,10 +303,10 @@ def auth_plan_step(ctx: dict[str, Any], page: dict[str, Any], tried: list[str]) 
         if existing and "login" not in tried:
             return {"method": "login", "email": existing.username, "account_ref": str(existing.id)}
         if not existing and "create" not in tried and (kinds & {"create_account", "email_signin"}) \
-                and acc.account_creation != "never":
+                and creation != "never":
             label = "Workday" if "myworkday" in host else host
             return {"method": "create", "email": email, "site_key": site_key, "site_label": label,
-                    "needs_consent": acc.account_creation == "ask"}
+                    "needs_consent": creation == "ask"}
     return {"method": "manual"}
 
 
@@ -401,10 +407,36 @@ def _files_for(ctx: dict[str, Any], plan: dict[str, Any]) -> list[dict[str, Any]
 
 # ---------------------------------------------------------------------------------- workflow --
 
+class Stuck(Exception):
+    """The application can't go on by itself, but its tab is open: hand it to the founder (takeover)."""
+
+    def __init__(self, reason: str, state: str = AppState.failed.value) -> None:
+        super().__init__(reason)
+        self.reason, self.state = reason, state
+
+
+class SessionLost(Exception):
+    """The runner's tab for this attempt is gone (runner restarted, Chrome closed) before any submit click."""
+
+
+MAX_SESSION_RESTARTS = 2
+
+
 @DBOS.workflow()
 def application_workflow(app_id: str) -> str:
     try:
-        return _application(app_id)
+        for restart in range(MAX_SESSION_RESTARTS + 1):
+            try:
+                return _application(app_id, restart)
+            except SessionLost:
+                if restart == MAX_SESSION_RESTARTS:
+                    raise
+                note_step(app_id, "session.restart", {"restart": restart + 1})
+                DBOS.sleep(30)  # let a restarting runner come back before opening the page again
+        raise SessionLost  # unreachable
+    except SessionLost:
+        crash_step(app_id, "the browser tab kept closing; tap retry")
+        return "failed: browser tab lost"
     except Exception as exc:
         root = (getattr(exc, "errors", None) or [exc])[-1]  # DBOS wraps step failures; show the real cause
         state = crash_step(app_id, f"{type(root).__name__}: {root}")
@@ -412,7 +444,7 @@ def application_workflow(app_id: str) -> str:
         return f"{state or 'failed'}: internal error"
 
 
-def _application(app_id: str) -> str:
+def _application(app_id: str, restart: int = 0) -> str:
     ctx = start_step(app_id)
     if ctx.get("skip"):
         return f"skipped: state {ctx.get('state')}"
@@ -422,13 +454,21 @@ def _application(app_id: str) -> str:
         ctx["tailored"] = tailored
         ctx["resume_document_id"] = tailored["document_id"]
         ctx["resume_filename"] = tailored["filename"]
-    ctr = Counter()
+    ctr = Counter(prefix=f"r{restart}-" if restart else "")
     cid = ctx["candidate_id"]
     session = f"app:{app_id}:{ctx['attempt']}"
-    nav_labels: list[str] = []
+
+    submit_tried = False
 
     def runner(label: str, ttype: TaskType, payload: dict[str, Any], timeout_s: int = 180) -> dict[str, Any]:
-        return call_runner(ctr, cid, label, ttype, session, payload, timeout_s=timeout_s)
+        nonlocal submit_tried
+        submit_tried = submit_tried or ttype == TaskType.submit
+        res = call_runner(ctr, cid, label, ttype, session, payload, timeout_s=timeout_s)
+        # A lost tab before the submit click: start this attempt over in a fresh tab. Never once a submit was
+        # tried (that could send the application twice); that case stays "uncertain".
+        if not res.get("ok") and res.get("error_kind") == "session_lost" and not submit_tried:
+            raise SessionLost(res.get("error", ""))
+        return res
 
     def fail(reason: str, state: str = AppState.failed.value) -> str:
         finish_step(ctx, state, [], [], [], {"error": reason})
@@ -449,97 +489,147 @@ def _application(app_id: str) -> str:
         return fail(f"could not open page: {res.get('error')}")
     record_page_step(ctx, res["data"]["page"], None, None, res.get("artifacts", []))
     page = res["data"]["page"]
-    page, nav_labels, outcome = _reach_form(ctx, ctr, runner, page)
-    if outcome:
-        return fail(outcome, AppState.skipped.value if outcome.startswith("job closed") else AppState.failed.value)
 
-    # 2. page loop ---------------------------------------------------------------------------------
-    pages: list[dict[str, Any]] = []
-    plans: list[dict[str, Any]] = []
-    results: list[dict[str, Any]] = []
-    extra: dict[str, Any] = {}
-    for _ in range(MAX_PAGES):
-        plan, fill, page_after = _complete_page(ctx, ctr, runner, page, extra)
-        if plan is None:
-            return fail(fill.get("error", "could not complete page") if fill else "expired",
-                        AppState.expired.value if fill is None else AppState.failed.value)
-        record_page_step(ctx, page, plan, fill, fill.get("_artifacts", []))
-        fill.pop("_artifacts", None)
-        pages.append(page)
-        plans.append(plan)
-        results.append(fill)
-        buttons = {b["kind"] for b in page_after.get("buttons", [])}
-        if "submit" in buttons or "next" not in buttons:
-            break
-        res = runner("next", TaskType.click, {"button_kind": "next"})
-        if not res.get("ok"):
-            return fail(f"could not go to next page: {res.get('error')}")
-        page = res["data"]["page"]
-        page["page_index"] = len(pages)
-    else:
-        return fail("too many pages")
+    def after_open(page: dict[str, Any]) -> str:
+        page, nav_labels, outcome = _reach_form(ctx, ctr, runner, page)
+        if outcome:
+            if outcome.startswith("dry run stopped"):  # not a failure: a real run would create the account here
+                set_outcome_step(app_id, "dry_run_needs_account")
+                return fail(outcome, AppState.skipped.value)
+            if outcome.startswith("job closed"):
+                return fail(outcome, AppState.skipped.value)
+            raise Stuck(outcome)
 
-    # 3. gate + review -----------------------------------------------------------------------------
-    gate = gate_step(ctx, plans, results)
-    if ctx.get("dry_run"):
-        # Dry run (testing / drift canary): everything except the final click.
-        finish_step(ctx, AppState.skipped.value, pages, plans, nav_labels,
-                    {"dry_run": True, "gate": gate, "outcome": "dry_run_complete"})
-        set_outcome_step(app_id, "dry_run_complete")
-        fire_runner(ctr, cid, "close", TaskType.close_session, session, {})
-        return "dry_run_complete"
-    if not gate["ok"]:
-        return fail("submit gate blocked: " + "; ".join(gate["problems"][:5]))
-    if gate["action"] != "auto_submit":
-        set_state_step(app_id, AppState.ready_for_review.value, {"rule": gate["rule"]})
-        decision = ask_human(ctr, cid, app_id, "review_before_submit",
-                             f"Review: {ctx['title']} at {ctx['company']}",
-                             {"job": _job(ctx), "gate": gate, "match_score": ctx["match_score"],
-                              "pages": _review_pages(pages, plans), "documents": _review_documents(ctx)})
-        if decision is None:
-            return fail("review expired", AppState.expired.value)
-        if decision.get("decision") != "approve":
-            return fail("skipped by you during review", AppState.skipped.value)
-        set_state_step(app_id, AppState.in_progress.value, {"approved_via": "review"})
+        # 2. page loop ---------------------------------------------------------------------------------
+        pages: list[dict[str, Any]] = []
+        plans: list[dict[str, Any]] = []
+        results: list[dict[str, Any]] = []
+        extra: dict[str, Any] = {}
+        for _ in range(MAX_PAGES):
+            plan, fill, page_after = _complete_page(ctx, ctr, runner, page, extra)
+            if plan is None:
+                if fill is None:  # nobody answered the questions in time
+                    return fail("expired", AppState.expired.value)
+                raise Stuck(fill.get("error", "could not complete page"))
+            record_page_step(ctx, page, plan, fill, fill.get("_artifacts", []))
+            fill.pop("_artifacts", None)
+            pages.append(page)
+            plans.append(plan)
+            results.append(fill)
+            buttons = {b["kind"] for b in page_after.get("buttons", [])}
+            if "submit" in buttons or "next" not in buttons:
+                break
+            res = runner("next", TaskType.click, {"button_kind": "next"})
+            if not res.get("ok"):
+                raise Stuck(f"could not go to next page: {res.get('error')}")
+            page = res["data"]["page"]
+            page["page_index"] = len(pages)
+        else:
+            raise Stuck("too many pages")
 
-        # the tab may have been closed while waiting: replay deterministically from stored plans
-        check = runner("check-alive", TaskType.extract, {})
-        if not check.get("ok") or check["data"]["page"].get("kind") != "form":
-            replay = _replay(ctx, runner, pages, plans)
-            if replay:
-                return fail(replay)
+        # 3. gate + review -----------------------------------------------------------------------------
+        gate = gate_step(ctx, plans, results)
+        if ctx.get("dry_run"):
+            # Dry run (testing / drift canary): everything except the final click.
+            finish_step(ctx, AppState.skipped.value, pages, plans, nav_labels,
+                        {"dry_run": True, "gate": gate, "outcome": "dry_run_complete"})
+            set_outcome_step(app_id, "dry_run_complete")
+            fire_runner(ctr, cid, "close", TaskType.close_session, session, {})
+            return "dry_run_complete"
+        if not gate["ok"]:
+            raise Stuck("submit gate blocked: " + "; ".join(gate["problems"][:5]))
+        if gate["action"] != "auto_submit":
+            set_state_step(app_id, AppState.ready_for_review.value, {"rule": gate["rule"]})
+            # keep the filled tab open (and in front) while the founder reviews; they may fix things in it
+            fire_runner(ctr, cid, "focus-review", TaskType.focus, session, {})
+            decision = ask_human(ctr, cid, app_id, "review_before_submit",
+                                 f"Review: {ctx['title']} at {ctx['company']}",
+                                 {"job": _job(ctx), "gate": gate, "match_score": ctx["match_score"],
+                                  "pages": _review_pages(pages, plans), "documents": _review_documents(ctx)})
+            if decision is None:
+                return fail("review expired", AppState.expired.value)
+            if decision.get("decision") != "approve":
+                return fail("skipped by you during review", AppState.skipped.value)
+            set_state_step(app_id, AppState.in_progress.value, {"approved_via": "review"})
 
-    # 4. submit ------------------------------------------------------------------------------------
-    set_state_step(app_id, AppState.submitting.value)
-    res = runner("submit", TaskType.submit, {"gate_token": gate_token(app_id, ctx["attempt"])}, timeout_s=120)
-    sub = SubmitResult.model_validate(res["data"]["result"]) if res.get("ok") else None
-    if sub and sub.page:
-        record_page_step(ctx, sub.page.model_dump(mode="json"), None, None, res.get("artifacts", []))
-    if sub is None:
-        state, detail = AppState.uncertain.value, {"error": res.get("error", "submit failed")}
-    elif sub.confirmed:
-        state, detail = AppState.submitted.value, {"confirmation": sub.confirmation_text[:500], "url": sub.final_url}
-    elif sub.submitted:
-        state, detail = AppState.uncertain.value, {"note": "no confirmation page detected", "url": sub.final_url}
-    elif sub.page and sub.page.kind == PageKind.captcha:
-        # Real browser rarely sees this; a human solves it, then we check the result.
-        ans = ask_human(ctr, cid, app_id, "captcha", f"CAPTCHA on {ctx['company']} application",
-                        {"job": _job(ctx), "message": "Solve the CAPTCHA in the JobOS Chrome window (it will submit), then tap Done."})
-        after = runner("after-captcha", TaskType.extract, {}) if ans else {"ok": False}
-        confirmed = after.get("ok") and after["data"]["page"].get("kind") == "confirmation"
-        state = AppState.submitted.value if confirmed else AppState.uncertain.value
-        detail = {"note": "captcha solved by user" if ans else "captcha not solved"}
-    elif sub.page and sub.page.kind == PageKind.form and sub.page.errors:
-        # The site's own validation rejected the click and the form is still on screen: nothing was sent,
-        # so this is a retryable failure, not an "uncertain" submission.
-        state, detail = AppState.failed.value, {"note": "form validation blocked submit (not sent)",
-                                                "errors": sub.page.errors[:5], "url": sub.final_url}
-    else:
-        errors = sub.page.errors if sub.page else []
-        state, detail = AppState.uncertain.value, {"note": "submit did not complete", "errors": errors[:5]}
-    finish_step(ctx, state, pages, plans, nav_labels, detail)
-    fire_runner(ctr, cid, "close", TaskType.close_session, session, {})
-    return state
+            # the tab may have been closed while waiting: replay deterministically from stored plans
+            check = runner("check-alive", TaskType.extract, {})
+            if not check.get("ok") or check["data"]["page"].get("kind") != "form":
+                replay = _replay(ctx, runner, pages, plans)
+                if replay:
+                    raise Stuck(replay)
+
+        # 4. submit ------------------------------------------------------------------------------------
+        set_state_step(app_id, AppState.submitting.value)
+        res = runner("submit", TaskType.submit, {"gate_token": gate_token(app_id, ctx["attempt"])}, timeout_s=120)
+        sub = SubmitResult.model_validate(res["data"]["result"]) if res.get("ok") else None
+        if sub and sub.page:
+            record_page_step(ctx, sub.page.model_dump(mode="json"), None, None, res.get("artifacts", []))
+        if sub is None:
+            state, detail = AppState.uncertain.value, {"error": res.get("error", "submit failed")}
+        elif sub.confirmed:
+            state, detail = AppState.submitted.value, {"confirmation": sub.confirmation_text[:500], "url": sub.final_url}
+        elif sub.submitted:
+            state, detail = AppState.uncertain.value, {"note": "no confirmation page detected", "url": sub.final_url}
+        elif sub.page and sub.page.kind == PageKind.captcha:
+            # Real browser rarely sees this; a human solves it, then we check the result.
+            ans = ask_human(ctr, cid, app_id, "captcha", f"CAPTCHA on {ctx['company']} application",
+                            {"job": _job(ctx), "message": "Solve the CAPTCHA in the JobOS Chrome window (it will submit), then tap Done."})
+            after = runner("after-captcha", TaskType.extract, {}) if ans else {"ok": False}
+            confirmed = after.get("ok") and after["data"]["page"].get("kind") == "confirmation"
+            state = AppState.submitted.value if confirmed else AppState.uncertain.value
+            detail = {"note": "captcha solved by user" if ans else "captcha not solved"}
+        elif sub.page and sub.page.kind == PageKind.form and sub.page.errors:
+            # The site's own validation rejected the click and the form is still on screen: nothing was sent.
+            # Hand the tab over so the founder can fix the field and continue (or submit it themselves).
+            raise Stuck("the site rejected the form (not sent): " + "; ".join(sub.page.errors[:3]))
+        else:
+            # The click never happened (no submit button found, or it did nothing): nothing was sent. The founder
+            # finishes it in the open tab, then Continue / I submitted it myself.
+            errors = sub.page.errors if sub.page else []
+            raise Stuck("could not press the final submit button (nothing was sent)"
+                        + (": " + "; ".join(errors[:3]) if errors else ""))
+        finish_step(ctx, state, pages, plans, nav_labels, detail)
+        if state == AppState.submitted.value:
+            fire_runner(ctr, cid, "close", TaskType.close_session, session, {})
+        else:  # not confirmed: leave the tab open and in front so the founder can see what happened
+            fire_runner(ctr, cid, "focus-uncertain", TaskType.focus, session, {})
+        return state
+
+    takeover = ctx.get("takeover") or {}
+    takeovers = 0
+    while True:
+        try:
+            return after_open(page)
+        except Stuck as st:
+            if not takeover.get("on_stuck", True) or takeovers >= int(takeover.get("max_per_application", 5)):
+                return fail(st.reason, st.state)
+            takeovers += 1
+            # the tab stays open: the founder finishes the step there, then Continue / Give up / I submitted it
+            set_state_step(app_id, AppState.needs_input.value, {"stuck": st.reason[:300]})
+            fire_runner(ctr, cid, f"focus-{takeovers}", TaskType.focus, session, {})
+            ans = ask_human(ctr, cid, app_id, "takeover", f"Stuck on {ctx['company']}: your turn in the browser",
+                            {"job": _job(ctx), "reason": st.reason[:500],
+                             "message": "The JobOS Chrome tab is still open on this application. Do the step "
+                                        "yourself there (type the code, pick the option, fix the field), then "
+                                        "press Continue and JobOS carries on from that page."})
+            if ans is None:
+                return fail(f"{st.reason} (no reply in time)", AppState.expired.value)
+            decision = ans.get("decision") or "continue"
+            if decision == "give_up":
+                return fail(f"{st.reason} (you gave up)", AppState.skipped.value)
+            set_state_step(app_id, AppState.in_progress.value, {"takeover": decision})
+            if decision == "submitted":
+                set_state_step(app_id, AppState.submitting.value, {"by": "you, in the browser"})
+                finish_step(ctx, AppState.submitted.value, [], [], [], {"note": "submitted by you in the browser"})
+                fire_runner(ctr, cid, "close", TaskType.close_session, session, {})
+                return AppState.submitted.value
+            res = runner(f"takeover-read-{takeovers}", TaskType.extract, {"settle": True, "settle_ms": 8000,
+                                                                          "stable_s": 2.0})
+            if not res.get("ok"):
+                return fail(f"could not read the page after your change: {res.get('error')}")
+            page = res["data"]["page"]
+            record_page_step(ctx, page, None, None, res.get("artifacts", []))
 
 
 # ---------------------------------------------------------------------------- sub-procedures --
@@ -553,6 +643,8 @@ def _reach_form(ctx, ctr, runner, page) -> tuple[dict[str, Any], list[str], str]
     nav_labels: list[str] = []
     auth_tried: list[str] = []
     recipe_nav = list(ctx.get("recipe_nav") or [])
+    late_form_checks = 0
+    apply_clicks = 0
     for _step in range(MAX_NAV_STEPS):
         kind = page.get("kind")
         if kind == "form":
@@ -577,7 +669,11 @@ def _reach_form(ctx, ctr, runner, page) -> tuple[dict[str, Any], list[str], str]
                 return page, nav_labels, res.get("error", "extract failed")
             page = res["data"]["page"]
             continue
-        if any(b["kind"] == "apply" for b in page.get("buttons", [])):
+        # Click "Apply" once. If that didn't reach the form, something opened over the page (Workday's "Start your
+        # application" dialog: Autofill with Resume / Apply Manually), and the job page's own Apply button is
+        # still there: hand over to the navigator instead of clicking Apply again.
+        if apply_clicks < 1 and any(b["kind"] == "apply" for b in page.get("buttons", [])):
+            apply_clicks += 1
             res = runner("apply-click", TaskType.click, {"button_kind": "apply"})
             if not res.get("ok"):
                 return page, nav_labels, f"apply button failed: {res.get('error')}"
@@ -591,6 +687,19 @@ def _reach_form(ctx, ctr, runner, page) -> tuple[dict[str, Any], list[str], str]
         action = decide_nav_step(ctx, obs["data"]["observation"], recipe_nav, nav_labels)
         if action["kind"] == "budget":  # daily LLM budget used up: wait, then look at the page again
             DBOS.sleep(BUDGET_WAIT_S)
+            continue
+        if action["kind"] == "done" and late_form_checks < 2:
+            # the navigator sees the form but the extractor found no fields yet: let the page finish building it
+            late_form_checks += 1
+            res = runner(f"late-form-{late_form_checks}", TaskType.extract,
+                         {"settle": True, "settle_ms": 15000, "stable_s": 4.0})
+            if res.get("ok"):
+                page = res["data"]["page"]
+            continue
+        if (action["kind"] == "fail" and not auth_tried and page.get("kind") != "login"
+                and SIGN_IN_ONLY.search(action.get("reason", ""))):
+            # the navigator found only sign-in paths: use the sign-in route (Google, saved account, new account)
+            page = {**page, "kind": "login"}
             continue
         if action["kind"] in ("fail", "done"):
             return page, nav_labels, f"could not find the application form ({action.get('reason', '')})"
@@ -609,11 +718,14 @@ def _authenticate(ctx, ctr, runner, page, tried: list[str]) -> tuple[dict[str, A
     plan = auth_plan_step(ctx, page, tried)
     method = plan["method"]
     tried.append(method)
+    session = f"app:{ctx['application_id']}:{ctx['attempt']}"
     if method == "manual":
+        fire_runner(ctr, ctx["candidate_id"], "focus-login", TaskType.focus, session, {})
         ans = ask_human(ctr, ctx["candidate_id"], ctx["application_id"], "login_required",
                         f"Sign-in needed for {ctx['company']}",
                         {"job": _job(ctx), "url": page.get("url"),
-                         "message": "Sign in (or create the account) in the JobOS Chrome window, then tap Done."})
+                         "message": "The tab is in front in the JobOS Chrome window. Sign in (or create the account) "
+                                    "there, typing any OTP / code straight into the page, then tap Done."})
         tried.extend(["google", "login", "create"])
         if ans is None:
             return page, "login not completed"
@@ -643,7 +755,7 @@ def _authenticate(ctx, ctr, runner, page, tried: list[str]) -> tuple[dict[str, A
     if res["data"].get("verify_email"):
         # 1) try the inbox: open the employer's verification link in a side tab, then come back
         since = verification_since_step()
-        for _ in range(10):  # ~5 minutes
+        for _ in range(3):  # ~1.5 minutes, then hand the tab to the founder (they may just type the code)
             link = find_verification_link_step(ctx, new_page.get("url", ""), since)
             if link:
                 side = runner("verify-open", TaskType.open_page, {"url": link}, timeout_s=120)
@@ -653,12 +765,13 @@ def _authenticate(ctx, ctr, runner, page, tried: list[str]) -> tuple[dict[str, A
                         return r2["data"]["page"], ""
                 break
             DBOS.sleep(30)
-        # 2) fall back to the human
+        # 2) fall back to the human, in the same tab
+        fire_runner(ctr, ctx["candidate_id"], "focus-verify", TaskType.focus, session, {})
         ans = ask_human(ctr, ctx["candidate_id"], ctx["application_id"], "verify_email",
                         f"Verify your email for {ctx['company']}",
-                        {"job": _job(ctx), "email": plan.get("email", ""),
-                         "message": "Open the verification email from the employer's careers site and click the "
-                                    "link (or let JobOS read it from your inbox), then tap Done."})
+                        {"job": _job(ctx), "email": plan.get("email", ""), "url": new_page.get("url", ""),
+                         "message": "The tab is in front in the JobOS Chrome window. If it asks for a code (OTP), "
+                                    "type it there; if it sent a link, click it in the email. Then tap Done."})
         if ans is not None:
             r2 = runner("re-extract-verify", TaskType.extract, {})
             new_page = r2["data"]["page"] if r2.get("ok") else new_page
@@ -707,22 +820,30 @@ def _complete_page(ctx, ctr, runner, page, extra):
     # Values already filled in earlier passes. Some fields vanish once filled (Greenhouse swaps a file input for a
     # filename chip), so a re-resolve of the re-extracted page no longer sees them; keep them in the evidence.
     filled: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    manual: set[str] = set()  # fields on this page the founder filled in the tab themselves
     for attempt in range(3):
-        plan = _resolve(ctx, page, extra, error_hints)
+        plan = _without(_resolve(ctx, page, extra, error_hints), manual)
         unresolved = [u for u in plan["unresolved"] if u.get("required", True)]
         if unresolved:
             set_state_step(ctx["application_id"], AppState.needs_input.value)
             questions = [{"key": u["key"], "label": u["label"], "type": u["type"], "options": u.get("options", []),
                           "reason": u.get("reason", ""), "suggestion": u.get("suggestion")} for u in unresolved]
+            # the tab is the founder's while they answer: they may type it there instead (e.g. an OTP)
+            fire_runner(ctr, ctx["candidate_id"], f"focus-q{page.get('page_index', 0)}-{attempt}", TaskType.focus,
+                        f"app:{ctx['application_id']}:{ctx['attempt']}", {})
             ans = ask_human(ctr, ctx["candidate_id"], ctx["application_id"], "missing_answer",
                             f"{len(questions)} question(s) for {ctx['company']}",
-                            {"job": _job(ctx), "questions": questions})
+                            {"job": _job(ctx), "questions": questions, "can_fill_in_browser": True})
             if ans is None:
                 return None, None, page
-            save_answers_step(ctx, questions, ans)
-            extra.update(ans.get("answers", {}))
+            if ans.get("in_browser"):
+                # "I filled these in the browser": leave those fields alone, remember nothing
+                manual.update(q["key"] for q in questions)
+            else:
+                save_answers_step(ctx, questions, ans)
+                extra.update(ans.get("answers", {}))
             set_state_step(ctx["application_id"], AppState.in_progress.value)
-            plan = _resolve(ctx, page, extra, error_hints)
+            plan = _without(_resolve(ctx, page, extra, error_hints), manual)
             if any(u.get("required", True) for u in plan["unresolved"]):
                 continue
         res = runner(f"fill-p{page.get('page_index', 0)}", TaskType.fill, {"plan": plan, "files": _files_for(ctx, plan)},
@@ -745,6 +866,14 @@ def _complete_page(ctx, ctr, runner, page, extra):
             if f.get("required") and not f.get("current_value")}
         page = page_after
     return plan, fill, page_after
+
+
+def _without(plan: dict[str, Any], manual: set[str]) -> dict[str, Any]:
+    """Drop fields the founder filled in the browser: JobOS neither asks about them again nor overwrites them."""
+    if manual:
+        plan["values"] = [v for v in plan.get("values", []) if v["key"] not in manual]
+        plan["unresolved"] = [u for u in plan.get("unresolved", []) if u["key"] not in manual]
+    return plan
 
 
 def _carry_forward(plan: dict[str, Any], fill: dict[str, Any],

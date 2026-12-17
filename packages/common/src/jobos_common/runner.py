@@ -29,6 +29,8 @@ class TaskType(StrEnum):
     close_session = "close_session"
     fetch_text = "fetch_text"  # load a URL and return visible text (career pages, webmail)
     auth = "auth"  # get past a sign-in wall: Google SSO, sign in, or create an account
+    resolve_link = "resolve_link"  # read a job link: details, JSON-LD, apply target (spec 0003 module 02)
+    focus = "focus"  # bring a session's tab to the front (the founder is about to take over)
 
 
 class ErrorKind(StrEnum):
@@ -107,6 +109,30 @@ class AuthPayload(BaseModel):
     # GET /runner/v1/secrets/{account_ref} at the moment it types it.
     account_ref: str = ""
     google_account: str = ""  # which Google account to pick in the chooser (default: first)
+
+
+class ResolveLinkPayload(BaseModel):
+    url: str
+    mode: str = "generic"  # generic | linkedin
+    follow_external_apply: bool = True  # linkedin: find where the outside "Apply" button leads (never applies)
+
+
+class ApplyCandidate(BaseModel):
+    text: str
+    href: str = ""
+    kind: str = "apply"  # apply | easy_apply | external_apply
+
+
+class ResolveLinkData(BaseModel):
+    final_url: str
+    status: int | None = None
+    title: str = ""
+    text: str = ""  # UNTRUSTED visible text (≤ 20k chars)
+    json_ld: list[str] = Field(default_factory=list)  # raw JSON-LD blocks
+    apply_candidates: list[ApplyCandidate] = Field(default_factory=list)
+    external_apply_url: str = ""  # linkedin: the employer page the Apply button opens
+    details: dict[str, str] = Field(default_factory=dict)  # title / company / location read from the page
+    signals: dict[str, bool] = Field(default_factory=dict)  # easy_apply, external_apply, closed, login_wall, checkpoint, captcha
 
 
 class CheckSessionPayload(BaseModel):

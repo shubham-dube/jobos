@@ -71,6 +71,33 @@ export default async function InterventionPage({ params }: { params: Promise<{ i
         </form>
       )}
 
+      {!closed && iv.kind === "missing_answer" && iv.payload.can_fill_in_browser && (
+        <form action={answerIntervention} className="card space-y-2">
+          <input type="hidden" name="id" value={iv.id} /><input type="hidden" name="kind" value="missing_answer_in_browser" />
+          <p className="text-sm">Or fill these yourself in the JobOS browser tab (it is in front now, kept open). JobOS will leave
+            those fields alone and carry on with the rest of the form. Nothing is saved to your answer bank.</p>
+          <button className="btn-secondary">I filled these in the browser — continue</button>
+        </form>
+      )}
+
+      {!closed && iv.kind === "takeover" && (
+        <form action={answerIntervention} className="card space-y-3">
+          <input type="hidden" name="id" value={iv.id} /><input type="hidden" name="kind" value={iv.kind} />
+          {iv.payload.reason && <p className="text-sm"><span className="font-medium">Where it got stuck:</span> {iv.payload.reason}</p>}
+          <p className="text-sm">{iv.payload.message}</p>
+          <ol className="list-decimal space-y-1 pl-5 text-sm text-slate-600">
+            <li>Go to the JobOS Chrome window: this job&apos;s tab is in front and stays open until you answer here.</li>
+            <li>Do the hard step yourself (an OTP code, a login, a tricky field, a CAPTCHA…).</li>
+            <li>Come back and choose what happens next.</li>
+          </ol>
+          <div className="flex flex-wrap gap-2">
+            <button name="decision" value="continue" className="btn">Continue: JobOS takes over again</button>
+            <button name="decision" value="submitted" className="btn-secondary">I submitted it myself</button>
+            <button name="decision" value="give_up" className="btn-secondary">Give up on this job</button>
+          </div>
+        </form>
+      )}
+
       {!closed && iv.kind === "review_before_submit" && (
         <div className="space-y-4">
           {iv.payload.documents && (
@@ -118,7 +145,7 @@ export default async function InterventionPage({ params }: { params: Promise<{ i
         </form>
       )}
 
-      {!closed && !["missing_answer", "review_before_submit", "account_creation_consent"].includes(iv.kind) && (
+      {!closed && !["missing_answer", "review_before_submit", "account_creation_consent", "takeover"].includes(iv.kind) && (
         <form action={answerIntervention} className="card space-y-3">
           <input type="hidden" name="id" value={iv.id} /><input type="hidden" name="kind" value={iv.kind} />
           <p className="text-sm">{iv.payload.message}</p>

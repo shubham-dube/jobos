@@ -20,12 +20,13 @@ from jobos_common.runner import TaskType
 class Counter:
     """Deterministic per-workflow sequence for idempotency keys."""
 
-    def __init__(self) -> None:
+    def __init__(self, prefix: str = "") -> None:
         self.n = 0
+        self.prefix = prefix  # set when one workflow starts a fresh attempt, so its keys don't collide
 
     def next(self, label: str) -> str:
         self.n += 1
-        return f"{DBOS.workflow_id}:{self.n}:{label}"
+        return f"{DBOS.workflow_id}:{self.prefix}{self.n}:{label}"
 
 
 @DBOS.step()

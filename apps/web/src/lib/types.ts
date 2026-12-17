@@ -42,9 +42,29 @@ export type Intervention = {
     match_score?: number;
     message?: string;
     url?: string;
+    reason?: string;
+    can_fill_in_browser?: boolean;
   };
 };
 export type Stats = {
   applications: Record<string, number>; matches: Record<string, number>; open_interventions: number;
   open_jobs: number; llm_cost_24h: number; llm_cost_total: number; llm_budget_24h: number;
 };
+export type LinkItem = {
+  id: string; position: number; url: string; link_type: string; tags: string[];
+  state: string; item_state: string; reason: string; apply_url: string | null; apply_family: string | null;
+  job: { id: string; title: string; company: string; locations: string[] } | null;
+  application: { id: string; state: string; dry_run: boolean; outcome: string | null; cost_usd: number | null } | null;
+  duplicate_of: string | null;
+  resolved: { via?: string; signals?: Record<string, unknown>; note?: string };
+};
+export type LinkBatchRow = {
+  id: string; created_at: string; options: { dry_run?: boolean; auto_apply?: boolean; force?: boolean };
+  links: number; summary: Record<string, number>;
+};
+export type LinkHealthRow = {
+  family: string; links: number; resolved: number; skipped: number; attempts: number; reached_review: number;
+  unattended: number; unattended_pct: number | null; human_steps_per_app: number | null; cost_per_app: number | null;
+  median_minutes: number | null; top_failures: string[];
+};
+export type LinkBatch = Omit<LinkBatchRow, "links"> & { items: LinkItem[] };

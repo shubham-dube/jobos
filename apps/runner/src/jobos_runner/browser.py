@@ -20,6 +20,7 @@ class BrowserManager:
         self._ctx: BrowserContext | None = None
         self._pages: dict[str, Page] = {}
         self._last_used: dict[str, float] = {}
+        self._held: set[str] = set()  # tabs handed to the founder (takeover): never closed as idle
         self._lock = asyncio.Lock()
 
     async def start(self) -> None:
@@ -69,10 +70,14 @@ class BrowserManager:
                 self._last_used[session_id] = time.monotonic()
             return page
 
+    def hold(self, session_id: str) -> None:
+        self._held.add(session_id)
+
     async def close_session(self, session_id: str) -> None:
         async with self._lock:
             page = self._pages.pop(session_id, None)
             self._last_used.pop(session_id, None)
+            self._held.discard(session_id)
         if page and not page.is_closed():
             with contextlib.suppress(Exception):
                 await page.close()
@@ -81,5 +86,5 @@ class BrowserManager:
         """Close tabs that have been idle for a long time (e.g. waiting days for a review)."""
         now = time.monotonic()
         for sid, ts in list(self._last_used.items()):
-            if now - ts > idle_s:
+            if now - ts > idle_s and sid not in self._held:
                 await self.close_session(sid)

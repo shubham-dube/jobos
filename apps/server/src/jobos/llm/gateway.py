@@ -13,7 +13,7 @@ from pydantic import BaseModel, ValidationError
 
 from jobos.config import Settings, get_settings
 
-from .base import BudgetExceeded, LLMError, LLMMessage, LLMProvider, LLMRequest, LLMResponse
+from .base import BudgetExceeded, LLMError, LLMMessage, LLMProvider, LLMRequest, LLMResponse, TruncatedOutput
 
 log = structlog.get_logger(__name__)
 T = TypeVar("T", bound=BaseModel)
@@ -95,8 +95,11 @@ class LLMGateway:
         temperature: float = 0.1,
         max_tokens: int = 4000,
         context: str = "",
+        require_complete: bool = False,
     ) -> T:
-        """``context``: stable text (same across many calls, e.g. the candidate profile) placed before ``user``
+        """``require_complete``: raise TruncatedOutput if the answer was cut off at ``max_tokens``, even when what
+        arrived still parses (providers may close the JSON, silently dropping the rest).
+        ``context``: stable text (same across many calls, e.g. the candidate profile) placed before ``user``
         and marked cacheable, so repeated calls pay a fraction of its input cost."""
         """Ask for JSON matching ``output``; validates and repairs once."""
         schema = output.model_json_schema()
@@ -111,6 +114,9 @@ class LLMGateway:
             req = LLMRequest(task=task, messages=messages, json_schema=schema, schema_name=output.__name__,
                              temperature=temperature, max_tokens=max_tokens, ref=ref)
             resp = self.complete(req)
+            if require_complete and (resp.raw.get("finish_reason") == "length" or resp.output_tokens >= max_tokens):
+                # no repair attempt: it would hit the same limit and cost the same again
+                raise TruncatedOutput(f"{task}: answer cut off at the {max_tokens} output token limit")
             try:
                 return output.model_validate(parse_json(resp.text))
             except (ValidationError, ValueError) as exc:
@@ -190,9 +196,15 @@ def build_gateway(settings: Settings | None = None) -> LLMGateway:
 
         providers["fake"] = FakeProvider()
     else:
-        from .openrouter import OpenRouterProvider
+        if settings.anthropic_api_key:
+            from .anthropic_provider import AnthropicProvider
 
-        providers["openrouter"] = OpenRouterProvider(settings.openrouter_api_key, settings.openrouter_base_url)
+            providers["anthropic"] = AnthropicProvider(settings.anthropic_api_key, settings.anthropic_effort)
+        # with only an Anthropic key, "openrouter:..." default routes fall through to Anthropic
+        if settings.openrouter_api_key or not providers:
+            from .openrouter import OpenRouterProvider
+
+            providers["openrouter"] = OpenRouterProvider(settings.openrouter_api_key, settings.openrouter_base_url)
     return LLMGateway(
         providers,
         routes=settings.llm_routes,

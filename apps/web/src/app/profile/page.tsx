@@ -1,7 +1,8 @@
 import { api } from "@/lib/api";
 import { Badge, ErrorBox } from "@/components/ui";
 import { show } from "@/lib/format";
-import { addAnswer, deleteAnswer, deleteDocument, importProfile, saveProfileJson, uploadDocument } from "../actions";
+import { addAnswer, deleteAnswer, deleteDocument, saveProfileJson, uploadDocument } from "../actions";
+import { ImportForm } from "./import-form";
 
 type Doc = { id: string; kind: string; label: string; filename: string; is_default: boolean };
 type Ans = { id: string; question: string; value: unknown; scope: string; scope_ref: string; source: string; use_count: number };
@@ -22,13 +23,7 @@ export default async function ProfilePage() {
         <p className="text-sm text-slate-500">
           {profile.basics.email ? <>{profile.basics.first_name} {profile.basics.last_name} · {profile.basics.email} · {profile.work.length} roles · {profile.projects.length} projects · {profile.skills.length} skills</> : "No profile yet — import one below."}
         </p>
-        <form action={importProfile} className="space-y-2">
-          <label className="label">Import from a resume (PDF) or paste your master profile document</label>
-          <input type="file" name="file" accept=".pdf,.txt,.md" className="text-sm" />
-          <textarea name="text" className="input min-h-32" placeholder="…or paste text / markdown here" />
-          <button className="btn">Build profile with AI</button>
-          <p className="text-xs text-slate-500">Creates a new profile version. The agent copies facts exactly and uses raw values (never &quot;alternative&quot; numbers).</p>
-        </form>
+        <ImportForm />
         <details>
           <summary className="cursor-pointer text-sm text-indigo-600">Edit profile JSON</summary>
           <form action={saveProfileJson} className="mt-2 space-y-2">

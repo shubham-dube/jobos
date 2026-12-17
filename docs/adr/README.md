@@ -22,3 +22,4 @@ One decision per file, numbered, never edited after acceptance except to change 
 | [0016](0016-sign-in-walls.md) | Sign-in walls: Google SSO, vault accounts, consented account creation | Accepted |
 | [0017](0017-no-aggregator-scraping.md) | Aggregator jobs via alert emails, not scraping libraries | Accepted |
 | [0018](0018-typst-resume-rendering.md) | Render tailored resumes with our own Typst template (not RenderCV) | Accepted |
+| [0019](0019-universal-link-apply.md) | Apply to any founder-supplied job link (LinkedIn resolution, screenshot fallback, takeover, Claude assist) | Proposed |

@@ -7,7 +7,15 @@ from typing import Any
 
 import httpx
 
-from .base import LLMError, LLMMessage, LLMRequest, LLMResponse
+from .base import CreditExhausted, LLMError, LLMMessage, LLMRequest, LLMResponse
+
+_CREDIT = ("key limit exceeded", "insufficient credits", "insufficient_quota", "credit balance", "requires more credits")
+
+
+def _out_of_credit(err: dict[str, Any]) -> bool:
+    # OpenRouter: HTTP/code 402, "Key limit exceeded (total limit)…", "Insufficient credits…"
+    msg = str(err.get("message", "")).lower()
+    return err.get("code") == 402 or any(k in msg for k in _CREDIT)
 
 # Anthropic models cache only where asked (cache_control breakpoints); OpenAI/Gemini cache prefixes
 # automatically, so for them plain text with the stable part first is enough.
@@ -41,6 +49,7 @@ class OpenRouterProvider:
             "Authorization": f"Bearer {api_key or 'proxy-injected'}",
             "X-Title": "JobOS",
         }
+        self._timeout_s = timeout_s
         self._client = httpx.Client(base_url=base_url, headers=headers, timeout=timeout_s)
 
     def complete(self, request: LLMRequest, model: str) -> LLMResponse:
@@ -63,7 +72,11 @@ class OpenRouterProvider:
             body["response_format"] = {"type": "json_object"}
             data = self._post(body)
         if data.get("error"):
-            raise LLMError(f"openrouter error: {data['error']}")
+            err = data["error"] if isinstance(data["error"], dict) else {"message": str(data["error"])}
+            if _out_of_credit(err):
+                raise CreditExhausted("openrouter: the API key is out of credit (its limit is used up); raise the "
+                                      "limit or add credit at openrouter.ai → Keys/Credits — JobOS resumes by itself")
+            raise LLMError(f"openrouter error: {str(err.get('message', err))[:300]}")
         try:
             choice = data["choices"][0]
             text = choice["message"].get("content") or ""
@@ -86,7 +99,9 @@ class OpenRouterProvider:
         last_exc: Exception | None = None
         for attempt in range(3):
             try:
-                resp = self._client.post("/chat/completions", json=body)
+                # long answers take longer to generate: allow about 10 ms per requested output token
+                timeout = max(self._timeout_s, body.get("max_tokens", 0) / 100)
+                resp = self._client.post("/chat/completions", json=body, timeout=timeout)
             except httpx.TransportError as exc:
                 last_exc = exc
                 time.sleep(2**attempt)

@@ -115,6 +115,7 @@ class Pacing(BaseModel):
 class Thresholds(BaseModel):
     min_match_score_to_queue: int = 60
     min_legitimacy_to_queue: int = 50
+    max_jobs_scored_per_day: int = 100  # AI scoring cap (rolling 24h); the most promising unscored jobs go first
     auto_answer_confidence: float = 0.8  # answer-bank reuse threshold
 
 
@@ -136,8 +137,41 @@ class TailoringSettings(BaseModel):
     cover_letter: str = "when_required"  # never | when_required | always
 
 
+class ConsentPolicy(BaseModel):
+    """What JobOS may accept on your behalf in application forms (spec 0003 AC8). "agree" = tick/answer yes
+    automatically; "ask" = ask you once (your answer is remembered for the same wording). Privacy notices and
+    "the information I gave is true" statements are always accepted: every value JobOS fills is traceable."""
+
+    site_terms: str = "agree"  # the careers portal's own terms of use / terms and conditions
+    background_check: str = "ask"  # background / criminal / credit / drug / reference checks
+    arbitration: str = "ask"  # arbitration agreements, class-action or jury-trial waivers
+    restrictive_covenant: str = "ask"  # non-compete, non-solicit, NDA
+
+
+class LinkSettings(BaseModel):
+    """Applying from pasted links (spec 0003). LinkedIn pages are opened only for links you paste, at human pace."""
+
+    linkedin_daily_cap: int = 60  # LinkedIn job pages opened per 24 hours
+    linkedin_min_gap_seconds: int = 20
+    linkedin_max_gap_seconds: int = 60
+    account_creation: str = "always"  # for link batches: always | ask | never (overrides accounts.account_creation)
+    # Work through a paste one job at a time: read a link, apply, and only open the next link once that application
+    # is finished (submitted, given up, failed). Easiest to follow while testing; turn off for volume.
+    one_at_a_time: bool = True
+
+
+class TakeoverSettings(BaseModel):
+    """When an application gets stuck, keep its tab open and let the founder finish the step by hand."""
+
+    on_stuck: bool = True  # False: fail and close the tab as before
+    max_per_application: int = 5  # Continue presses per application before it gives up
+
+
 class CandidateSettings(BaseModel):
     approval_rules: list[ApprovalRule] = Field(default_factory=list)  # empty => review everything
+    consent: ConsentPolicy = Field(default_factory=ConsentPolicy)
+    links: LinkSettings = Field(default_factory=LinkSettings)
+    takeover: TakeoverSettings = Field(default_factory=TakeoverSettings)
     pacing: Pacing = Field(default_factory=Pacing)
     thresholds: Thresholds = Field(default_factory=Thresholds)
     platform_native_enabled: list[str] = Field(default_factory=list)  # e.g. ["linkedin", "naukri"]

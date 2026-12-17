@@ -58,7 +58,11 @@ def evaluate_step(search_profile_id: str, max_llm_scores: int) -> dict[str, Any]
         if sp is None:
             return {}
         st = get_candidate_settings(s, sp.candidate_id)
-        stats = evaluate_jobs(s, get_gateway(), sp, max_llm_scores=max_llm_scores,
+        scored_today = s.scalar(select(func.count()).select_from(Match).where(
+            Match.candidate_id == sp.candidate_id,
+            Match.scored_at >= datetime.now(UTC) - timedelta(hours=24))) or 0
+        room = max(st.thresholds.max_jobs_scored_per_day - scored_today, 0)
+        stats = evaluate_jobs(s, get_gateway(), sp, max_llm_scores=min(max_llm_scores, room),
                               min_score_shortlist=st.thresholds.min_match_score_to_queue)
         return stats.__dict__
 
@@ -101,7 +105,7 @@ def auto_queue_step(search_profile_id: str) -> list[tuple[str, str, str]]:
 @DBOS.workflow()
 def discovery_workflow(search_profile_id: str, max_llm_scores: int = 500, crawl: bool = True) -> dict[str, Any]:
     """Crawl due boards (optional), evaluate/score new jobs, auto-queue. Scoring runs on the cheap ``job`` route
-    (≈ $0.0006/job on Haiku), so the default scores up to 500 jobs per run."""
+    (≈ $0.0006/job on Haiku), at most ``thresholds.max_jobs_scored_per_day`` jobs in any 24 hours."""
     summary: dict[str, Any] = {"crawled": 0, "new_jobs": 0, "errors": 0}
     for cid in companies_due_step() if crawl else []:
         r = crawl_step(cid)
@@ -148,17 +152,33 @@ def board_discovery_workflow(names: list[str] | None = None, batch: int = 20) ->
     return {"probed": len(todo), "added": len(added), "companies": added}
 
 
+ACTIVE = ["PENDING", "ENQUEUED"]
+
+
+def discovery_prefix(sp_id: str) -> str:
+    """Every discovery run of a search profile (scheduled or manual) has a workflow id starting with this."""
+    return f"discovery:{sp_id}:"
+
+
 @DBOS.step()
 def due_search_profiles_step() -> list[str]:
+    """Profiles whose schedule is due and that have no run queued or in progress. ``last_run_at`` is only set when a
+    run finishes, so without the second check a long run looked "due" again and every tick started another one."""
     now = datetime.now(UTC)
     with session_scope() as s:
-        return [str(sp.id) for sp in s.scalars(select(SearchProfile).where(SearchProfile.enabled.is_(True)))
-                if sp.last_run_at is None or sp.last_run_at + timedelta(minutes=sp.schedule_minutes) <= now]
+        due = [str(sp.id) for sp in s.scalars(select(SearchProfile).where(SearchProfile.enabled.is_(True)))
+               if sp.last_run_at is None or sp.last_run_at + timedelta(minutes=sp.schedule_minutes) <= now]
+    return [sp_id for sp_id in due if not DBOS.list_workflows(
+        workflow_id_prefix=discovery_prefix(sp_id), status=ACTIVE, limit=1, load_input=False, load_output=False)]
 
 
 @DBOS.workflow()
 def discovery_tick(scheduled_time: datetime, context: Any) -> None:
+    from .runtime import DISCOVERY_QUEUE
+
+    queue = DBOS.retrieve_queue(DISCOVERY_QUEUE)
+    assert queue is not None
     for sp_id in due_search_profiles_step():
         slot = scheduled_time.strftime("%Y%m%d%H%M")
-        with SetWorkflowID(f"discovery:{sp_id}:{slot}"):
-            DBOS.start_workflow(discovery_workflow, sp_id)
+        with SetWorkflowID(f"{discovery_prefix(sp_id)}{slot}"):
+            queue.enqueue(discovery_workflow, sp_id)  # same one-at-a-time queue as "Run now"

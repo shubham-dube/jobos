@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,6 +23,13 @@ def normalize_question(q: str) -> str:
     return " ".join(q.split())
 
 
+def same_question_key(q: str) -> str:
+    """Strict form of a question, for reusing an answer without any AI check. Only case, spacing and ordinary
+    punctuation are ignored: "C++" vs "C#", "(INR)" vs "(USD)" or "(₹)" vs "($)" stay different questions."""
+    chars = (" " if c in "*✱" or (c != "#" and unicodedata.category(c).startswith("P")) else c for c in q.casefold())
+    return " ".join("".join(chars).split())
+
+
 @dataclass
 class AnswerCandidate:
     id: str
@@ -30,11 +38,13 @@ class AnswerCandidate:
     options: list[str]
     similarity: int
     scope: str
+    exact: bool = False  # the same question, so safe to fill without the resolver judging it
 
 
 def find_candidates(s: Session, candidate_id: uuid.UUID, question: str, *, company: str = "", job_id: str = "",
                     limit: int = 3, min_similarity: int = 70) -> list[AnswerCandidate]:
     qn = normalize_question(question)
+    key = same_question_key(question)
     rows = s.scalars(select(Answer).where(
         Answer.candidate_id == candidate_id,
         or_(Answer.scope == "global",
@@ -44,11 +54,14 @@ def find_candidates(s: Session, candidate_id: uuid.UUID, question: str, *, compa
     scored = []
     for a in rows:
         sim = int(max(fuzz.token_set_ratio(qn, a.question_norm), fuzz.ratio(qn, a.question_norm)))
-        if sim >= min_similarity:
+        exact = bool(key) and same_question_key(a.question) == key
+        if exact or sim >= min_similarity:
             # job/company scoped answers win ties
             bonus = {"job": 2, "company": 1}.get(a.scope, 0)
-            scored.append((sim + bonus, AnswerCandidate(str(a.id), a.question, a.value, a.options or [], sim, a.scope)))
-    scored.sort(key=lambda t: -t[0])
+            scored.append(((exact, sim + bonus),
+                           AnswerCandidate(str(a.id), a.question, a.value, a.options or [], sim, a.scope, exact)))
+    # the same question first: a looser match must never push it out of the top results
+    scored.sort(key=lambda t: t[0], reverse=True)
     return [c for _, c in scored[:limit]]
 
 

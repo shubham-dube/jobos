@@ -378,6 +378,45 @@ class AuditLog(Base):
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
+class LinkBatch(TimestampMixin, Base):
+    """One paste of job links (spec 0003 module 01). The raw text is not stored, only its hash."""
+
+    __tablename__ = "link_batches"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_id)
+    candidate_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("candidates.id", ondelete="CASCADE"), index=True)
+    raw_text_hash: Mapped[str] = mapped_column(String(64), default="")
+    options: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)  # {dry_run, auto_apply, ...}
+    workflow_id: Mapped[str] = mapped_column(String(200), default="")
+
+
+class LinkItem(Base):
+    """One job link of a batch: resolved to a job, then applied to (state mirrors the application)."""
+
+    __tablename__ = "link_items"
+    __table_args__ = (Index("ix_link_items_candidate_canonical", "candidate_id", "canonical_url"),)
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_id)
+    batch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("link_batches.id", ondelete="CASCADE"), index=True)
+    candidate_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("candidates.id", ondelete="CASCADE"))
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    raw_url: Mapped[str] = mapped_column(Text)  # opened as given (canonical form is only for de-duplication)
+    canonical_url: Mapped[str] = mapped_column(Text)
+    link_type: Mapped[str] = mapped_column(String(30), default="unknown")  # site family of the pasted link
+    tags: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    # new | resolving | resolved | applying | duplicate | skipped | failed  (after "applying", see the application)
+    state: Mapped[str] = mapped_column(String(20), default="new", index=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    apply_url: Mapped[str] = mapped_column(Text, default="")  # where the application form lives
+    apply_family: Mapped[str] = mapped_column(String(30), default="")  # site family of apply_url
+    job_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    application_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("applications.id", ondelete="SET NULL"),
+                                                             nullable=True)
+    duplicate_of: Mapped[uuid.UUID | None] = mapped_column(nullable=True)  # earlier link item for the same job
+    resolved: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)  # how it was resolved (via, signals)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class SiteAccount(TimestampMixin, Base):
     """Accounts the agents created/used on employer sites (Workday tenants etc.). Password encrypted (vault)."""
 

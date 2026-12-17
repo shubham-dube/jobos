@@ -22,8 +22,9 @@ export default async function Jobs({ searchParams }: { searchParams: Promise<{ s
       <div className="flex flex-wrap items-end justify-between gap-3">
         <h1 className="mb-0">Jobs <span className="text-base font-normal text-slate-500">({data.total})</span></h1>
         <form action={importJobUrl} className="flex gap-2">
-          <input name="url" className="input w-80" placeholder="Paste a job link (Greenhouse, Lever, Ashby, Workday, Google Forms…)" required />
+          <input name="url" className="input w-80" placeholder="Paste a job link (any site) to apply" required />
           <button className="btn-secondary">Add</button>
+          <Link href="/links" className="self-center whitespace-nowrap text-sm text-indigo-600 hover:underline">many links →</Link>
         </form>
       </div>
       <div className="flex flex-wrap items-center gap-2">
